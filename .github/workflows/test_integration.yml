@@ -49,6 +49,7 @@ jobs:
           - { lxd-channel: "5.21/stable", cloud: "microk8s", cloud-channel: "1.32-strict", juju: "3" }
           - { lxd-channel: "5.21/stable", cloud: "microk8s", cloud-channel: "1.32-strict", juju: "4.0/edge" }
           - { lxd-channel: "5.21/stable", cloud: "microk8s", cloud-channel: "1.32-strict", juju: "4.1/edge" }
+        shard: ["1", "2", "3", "4"]
     timeout-minutes: 90
     steps:
       - name: Free Disk Space (Ubuntu)
@@ -163,6 +164,21 @@ jobs:
           echo "TEST_PUBLIC_BR=10.170.80.0/24" >> $GITHUB_ENV
           echo "JUJU_SKIP_FAILED_DELETION=true" >> $GITHUB_ENV
       - run: go mod download
+      # Split the package's tests across the matrix shards. Tests are sorted by
+      # name and dealt round-robin, so tests of the same resource (which are
+      # adjacent alphabetically and cost about the same) land on different shards.
+      - name: Select tests for this shard
+        id: shard
+        env:
+          TEST_CLOUD: ${{ matrix.action-operator.cloud }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: 4
+        run: |
+          go test ./internal/provider/ -list '.*' | grep '^Test' | sort > tests.txt
+          awk -v idx="$SHARD_INDEX" -v n="$SHARD_COUNT" '(NR - 1) % n == idx - 1' tests.txt > shard.txt
+
+          echo "Shard $SHARD_INDEX/$SHARD_COUNT runs $(wc -l < shard.txt) of $(wc -l < tests.txt) tests"
+          echo "run=^($(paste -sd'|' shard.txt))$" >> "$GITHUB_OUTPUT"
       # gotestsum re-runs only the tests that failed (at most once, and only
       # when 5 or fewer failed) as a backstop against one-off flakes failing
       # the whole job. Tests that passed on the rerun are flagged in the
@@ -173,6 +189,7 @@ jobs:
           TF_ACC: "1"
           TEST_CLOUD: ${{ matrix.action-operator.cloud }}
           TEST_VAULT_ADDR: ${{ env.TEST_VAULT_ADDR }}
+          TEST_RUN_REGEX: ${{ steps.shard.outputs.run }}
         run: |
           go run gotest.tools/gotestsum@v1.13.0 \
             --format standard-verbose \
@@ -180,13 +197,13 @@ jobs:
             --rerun-fails-max-failures=5 \
             --rerun-fails-report=rerun-report.txt \
             --packages ./internal/provider/ \
-            -- -parallel 4 -timeout 90m -cover
+            -- -parallel 4 -timeout 90m -cover -run "$TEST_RUN_REGEX"
         timeout-minutes: 90
       - name: Upload flaky-test rerun report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rerun-report-${{ matrix.action-operator.cloud }}-${{ strategy.job-index }}
+          name: rerun-report-${{ matrix.action-operator.cloud }}-${{ matrix.shard }}-${{ strategy.job-index }}
           path: rerun-report.txt
           if-no-files-found: ignore
       - name: Dump Juju bootstrap logs on failure
